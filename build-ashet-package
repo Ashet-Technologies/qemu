@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# Build both host packages from this checkout. Requires Docker and GNU coreutils.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+output=$repo/ashet-pkg
+
+die() {
+    printf 'build-ashet-package: %s\n' "$*" >&2
+    exit 1
+}
+
+check_output() {
+    if [[ -L $output || ( -e $output && ! -d $output ) ]]; then
+        die "$output must be a directory or absent"
+    fi
+}
+
+# Serialize runs without using the output directory as a lock.
+exec {lock}<"$repo"
+flock "$lock"
+check_output
+
+work=$(mktemp -d -- "$repo/.ashet-package.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Copy working-tree versions of tracked files. The build downloads its own
+# pinned subprojects and uses the firmware blobs already tracked in the fork.
+mkdir -- "$work/source"
+git -C "$repo" ls-files --stage -z |
+    while IFS= read -r -d '' entry; do
+        [[ $entry == '160000 '* ]] && continue
+        path=${entry#*$'\t'}
+        if [[ -f $repo/$path || -L $repo/$path ]]; then
+            printf '%s\0' "$path"
+        fi
+    done |
+    tar -C "$repo" --no-recursion --null -T - -cf - |
+    tar -C "$work/source" -xf -
+
+read -r version < "$work/source/VERSION"
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "invalid release version: $version"
+
+docker build --platform linux/amd64 --iidfile "$work/image" - <<'DOCKERFILE'
+FROM registry.fedoraproject.org/fedora:44
+RUN dnf -y install bash binutils bzip2 ca-certificates curl diffutils findutils gcc \
+        git glib2-static glibc-static libfdt-devel libfdt-static make meson ninja-build \
+        pcre2-static pkgconf-pkg-config python3-pip python3-setuptools python3-wheel \
+        tar xz zlib-ng-compat-static \
+        mingw64-gcc mingw64-gettext-static mingw64-glib2-static \
+        mingw64-pcre2-static mingw64-pixman-static mingw64-pkg-config \
+        mingw64-win-iconv-static mingw64-winpthreads-static mingw64-zlib-static \
+    && dnf clean all
+
+# Fedora provides a static Pixman RPM for MinGW. Build the Linux archive from
+# the upstream 0.46.4 release and check its published SHA-512 digest.
+RUN curl --fail --silent --show-error --location \
+        https://cairographics.org/releases/pixman-0.46.4.tar.xz -o /tmp/pixman.tar.xz \
+    && echo '83b133e7969ba34f883f4e08dcc5d388c4397f43ce836c191c05945fe77c16ff501d531600780c12678a0d08105828a6bdeff2156b63f9c1a84087bc7f40ae9f  /tmp/pixman.tar.xz' \
+        | sha512sum -c - \
+    && tar -C /tmp -xf /tmp/pixman.tar.xz \
+    && meson setup /tmp/pixman-build /tmp/pixman-0.46.4 \
+        --prefix=/opt/pixman --libdir=lib --buildtype=release --default-library=static \
+        -Dauto_features=disabled \
+    && meson install -C /tmp/pixman-build \
+    && rm -rf /tmp/pixman.tar.xz /tmp/pixman-0.46.4 /tmp/pixman-build
+DOCKERFILE
+
+docker run --rm -i --platform linux/amd64 --user "$(id -u):$(id -g)" \
+    --mount "type=bind,source=$work,target=/work" --workdir /work \
+    --env HOME=/work --env LC_ALL=C --env QEMU_BUILD_JOBS \
+    "$(< "$work/image")" bash -s <<'BUILD'
+set -euo pipefail
+
+jobs=${QEMU_BUILD_JOBS:-$(nproc)}
+mkdir package
+# Fetch the pinned SLIRP revision without downloading its full Git history.
+if ! grep -Eq '^depth[[:space:]]*=' source/subprojects/slirp.wrap; then
+    sed -i '/^\[wrap-git\]$/a depth = 1' source/subprojects/slirp.wrap
+fi
+(cd source && meson subprojects download keycodemapdb berkeley-softfloat-3 berkeley-testfloat-3 slirp dtc)
+
+# The pinned SLIRP header assumes DLL linkage on Windows. The source copy
+# needs ordinary declarations when both SLIRP and its caller link statically.
+sed -i 's/^#ifdef BUILDING_LIBSLIRP$/#if defined(SLIRP_STATIC)\n# define SLIRP_EXPORT\n#elif defined(BUILDING_LIBSLIRP)/' \
+    source/subprojects/slirp/src/libslirp.h
+
+configure_args=(
+    --target-list=x86_64-softmmu,riscv32-softmmu,arm-softmmu,aarch64-softmmu
+    --static --without-default-features --disable-download
+    --enable-system --enable-tcg --enable-vnc --enable-pixman --enable-slirp
+    --enable-install-blobs --enable-relocatable
+    --disable-gtk --disable-sdl --disable-curses --disable-spice --disable-opengl
+    --disable-modules --disable-plugins --disable-rust --disable-tools
+    --disable-docs --disable-debug-info --disable-werror --enable-strip
+    --prefix=/ashet-pkg --datadir=share --with-suffix=qemu
+    -Dforce_fallback_for=slirp -Dslirp:default_library=static
+)
+guests=(x86_64 riscv32 arm aarch64)
+
+build_host() (
+    platform=$1
+    suffix=$2
+    shift 2
+    mkdir "$platform"
+    cd "$platform"
+    if ! ../source/configure "${configure_args[@]}" --bindir="$platform" "$@"; then
+        if [[ -f meson-logs/meson-log.txt ]]; then
+            tail -80 meson-logs/meson-log.txt >&2
+        fi
+        exit 1
+    fi
+    DESTDIR="$PWD/install" ninja -j "$jobs" install
+
+    installed=$PWD/install/ashet-pkg
+    mkdir "../package/$platform"
+    for guest in "${guests[@]}"; do
+        binary=qemu-system-$guest$suffix
+        install -m 755 "$installed/$platform/$binary" "../package/$platform/$binary"
+    done
+    if [[ $platform == x86_64-linux ]]; then
+        mkdir ../package/share
+        cp -a "$installed/share/qemu" ../package/share/
+    fi
+)
+
+# Meson can choose a MinGW import library even when QEMU is linking statically.
+build_host x86_64-windows .exe --cross-prefix=x86_64-w64-mingw32- \
+    --extra-cflags=-DSLIRP_STATIC --enable-fdt=internal
+PKG_CONFIG_PATH=/opt/pixman/lib/pkgconfig build_host x86_64-linux '' --enable-fdt=system
+
+for guest in "${guests[@]}"; do
+    linux=package/x86_64-linux/qemu-system-$guest
+    windows=package/x86_64-windows/qemu-system-$guest.exe
+
+    grep -Eq 'Machine:.*X86-64' <<< "$(readelf -hW "$linux")"
+    grep -Eq 'Class:.*ELF64' <<< "$(readelf -hW "$linux")"
+    if grep -Eq '^ *INTERP\b' <<< "$(readelf -lW "$linux")" ||
+       grep -Fq '(NEEDED)' <<< "$(readelf -dW "$linux")"; then
+        printf 'Unexpected shared library dependency in %s\n' "$linux" >&2
+        exit 1
+    fi
+
+    grep -Fq 'file format pei-x86-64' <<< "$(objdump -f "$windows")"
+    imports=$(objdump -p "$windows" | awk '/DLL Name:/ {print tolower($3)}')
+    [[ -n $imports ]]
+    for dll in $imports; do
+        case $dll in
+            api-ms-win-*.dll|ext-ms-win-*.dll|advapi32.dll|bcrypt.dll|crypt32.dll|\
+            dbghelp.dll|dnsapi.dll|gdi32.dll|iphlpapi.dll|kernel32.dll|kernelbase.dll|\
+            msvcrt.dll|netapi32.dll|ntdll.dll|ole32.dll|oleaut32.dll|pathcch.dll|\
+            psapi.dll|rpcrt4.dll|secur32.dll|setupapi.dll|shell32.dll|shlwapi.dll|\
+            ucrtbase.dll|user32.dll|userenv.dll|version.dll|winmm.dll|winspool.drv|ws2_32.dll) ;;
+            *) printf 'Unexpected DLL import in %s: %s\n' "$windows" "$dll" >&2; exit 1 ;;
+        esac
+    done
+done
+
+test -s package/share/qemu/bios-256k.bin
+test -s package/share/qemu/keymaps/en-us
+test -s package/share/qemu/opensbi-riscv32-generic-fw_dynamic.bin
+cp source/COPYING source/COPYING.LIB source/LICENSE package/
+BUILD
+
+cat > "$work/package/build.zig.zon" <<EOF
+.{
+    .name = .ashet_qemu,
+    .version = "$version",
+    .minimum_zig_version = "0.17.1",
+    .fingerprint = 0x895269c298ca4a6f,
+    .dependencies = .{},
+    .paths = .{
+        "build.zig.zon",
+        "x86_64-linux",
+        "x86_64-windows",
+        "share",
+        "COPYING",
+        "COPYING.LIB",
+        "LICENSE",
+    },
+}
+EOF
+
+check_output
+if [[ -d $output ]]; then
+    mv --exchange --no-copy -T -- "$work/package" "$output"
+else
+    mv --no-copy -T -- "$work/package" "$output"
+fi
+printf 'Built QEMU %s package at %s\n' "$version" "$output"

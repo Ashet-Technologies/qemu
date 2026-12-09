@@ -23,3 +23,5 @@ GTAGS
 
 .prefix/
 .build/
+/ashet-pkg/
+/.ashet-package.*/
