@@ -17,7 +17,7 @@ configure:
         --prefix="{{justfile_directory()}}/{{installdir}}"
 
 build: build-arm build-riscv32 build-i386 build-x86_64
-    
+
 build-arm:
     ninja -C {{builddir}} qemu-system-arm
 

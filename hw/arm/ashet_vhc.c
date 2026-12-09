@@ -1,19 +1,19 @@
 #include "qemu/osdep.h"
-#include "exec/address-spaces.h"
 #include "hw/arm/armv7m.h"
 #include "hw/arm/boot.h"
-#include "hw/boards.h"
-#include "hw/char/serial-mm.h"
+#include "hw/arm/machines-qom.h"
 #include "hw/char/pl011.h"
-#include "hw/qdev-clock.h"
+#include "hw/core/boards.h"
+#include "hw/core/qdev-clock.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/sysbus.h"
 #include "hw/misc/sifive_test.h"
 #include "hw/rtc/goldfish_rtc.h"
-#include "hw/qdev-properties.h"
 #include "hw/ssi/pl022.h"
 #include "qapi/error.h"
 #include "qemu/error-report.h"
-#include "sysemu/sysemu.h"
-#include "cpu.h"
+#include "system/address-spaces.h"
+#include "system/system.h"
 
 #define ROM_BASE 0x00000000UL
 
@@ -222,4 +222,4 @@ static void ashet_vhc_machine_init(MachineClass *mc) {
   mc->default_ram_id = "RP2350.xip1.psram";
 }
 
-DEFINE_MACHINE("ashet-vhc", ashet_vhc_machine_init)
+DEFINE_MACHINE_ARM("ashet-vhc", ashet_vhc_machine_init)
